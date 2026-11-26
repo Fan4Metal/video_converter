@@ -20,10 +20,11 @@ def get_ffmpeg_version(ffmpeg_path: str) -> dict:
         ffmpeg_version_match = re.search(r"ffmpeg version ([\w.-]+)", output)
         ffmpeg_version = ffmpeg_version_match.group(1) if ffmpeg_version_match else "Unknown"
 
-        libavcodec_match = re.search(r"libavcodec\s+(\d+\.\s*\d+\.\s*\d+)", output)
-        libavcodec_version = libavcodec_match.group(1).replace(" ", "") if libavcodec_match else "Unknown"
-
-        return {"ffmpeg": ffmpeg_version, "libavcodec": libavcodec_version}
+        versions = {"ffmpeg": ffmpeg_version}
+        for lib in ("libavcodec", "libavformat"):
+            match = re.search(rf"{lib}\s+(\d+\.\s*\d+\.\s*\d+)", output)
+            versions[lib] = match.group(1).replace(" ", "") if match else "Unknown"
+        return versions
     except FileNotFoundError:
         return "FFmpeg не установлен"
 

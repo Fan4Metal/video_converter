@@ -379,7 +379,10 @@ CBR — постоянный битрейт видео.
             self.btn_start.Disable()
         ffmpeg_ver = get_ffmpeg_version(FFMPEG_PATH)
         if ffmpeg_ver != "FFmpeg не установлен":
-            self.log.AppendText(f"✅ FFmpeg: {ffmpeg_ver['ffmpeg']}, Libavcodec: {ffmpeg_ver['libavcodec']}\n")
+            self.log.AppendText(
+                f"✅ FFmpeg: {ffmpeg_ver['ffmpeg']}, Libavcodec: {ffmpeg_ver['libavcodec']}, "
+                f"Libavformat: {ffmpeg_ver['libavformat']}\n"
+            )
 
         # проверка аппаратного энкодера NVENC
         if os.path.isfile(FFMPEG_PATH):
