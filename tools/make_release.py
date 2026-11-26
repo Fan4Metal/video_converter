@@ -246,6 +246,7 @@ def close_running_copy(folder: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Сборка выпуска Video Converter")
     parser.add_argument("--install", action="store_true", help="затем тихо установить сборку поверх установленной копии")
+    parser.add_argument("--no-tests", action="store_true", help="пропустить локальные тесты перед сборкой")
     args = parser.parse_args()
 
     # Построчная буферизация: при перенаправлении в файл заголовки шагов идут перед выводом сборщиков.
@@ -258,6 +259,11 @@ def main() -> int:
         file_version = version_info_version(version)
         print(f"  версия:                {version} (из vc/__init__.py), VERSIONINFO {file_version}")
         iscc = check_prerequisites()
+        if not args.no_tests:
+            run_command(
+                [sys.executable, "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py"],
+                "Тесты",
+            )
 
         steps.next(2, "PyInstaller")
         run_pyinstaller()

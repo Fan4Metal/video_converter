@@ -77,7 +77,7 @@ class ProbeMixin:
                     wx.CallAfter(gauge.SetValue, 0)
                 wx.CallAfter(self.log.AppendText, f"\n🎯 [{job_idx}/{len(jobs)}] {os.path.basename(path)}\n")
 
-                video_args = self._build_video_args(
+                video_attempts = self._build_video_attempts(
                     input_path=path,
                     video_info=entry.info or {},
                     skip_video=False,
@@ -104,7 +104,7 @@ class ProbeMixin:
                             self.progress_label.SetLabel,
                             f"Оценка: файл {job_idx} из {len(jobs)} │ фрагмент {seg_idx}/{len(segments)}",
                         )
-                        seg_bytes, seg_sec = self._probe_encode_segment(path, start, length, video_args, out)
+                        seg_bytes, seg_sec = self._probe_encode_segment(path, start, length, video_attempts, out)
                         total_bytes += seg_bytes
                         total_sec += seg_sec
                         done += 1
@@ -155,47 +155,36 @@ class ProbeMixin:
             f"   💾 Ожидаемый размер: {old_est} → {new_est}\n"
         )
 
-    def _probe_encode_segment(self, path: str, start: float, length: float, video_args: list[str], out: str) -> tuple[int, float]:
+    def _probe_encode_segment(self, path: str, start: float, length: float, video_attempts: list, out: str) -> tuple[int, float]:
         """Кодирует фрагмент без звука; возвращает (байты видео, секунды)."""
-        cmd = [
-            FFMPEG_PATH,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-ss",
-            f"{start:.3f}",
-            "-t",
-            f"{length:.3f}",
-            *self.hw_decode_args(skip_video=False),
-            "-i",
-            path,
-            "-map",
-            "0:v:0",
-            "-an",
-            "-sn",
-            *video_args,
-            out,
-        ]
-        try:
-            self.probe_process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            _, err = self.probe_process.communicate()
-            rc = self.probe_process.returncode
-        except Exception as e:
-            wx.CallAfter(self.log.AppendText, f"   ❌ Не удалось запустить ffmpeg: {e}\n")
-            return 0, 0.0
-        if self.probe_cancel.is_set():
-            return 0, 0.0
-        if rc != 0:
-            wx.CallAfter(self.log.AppendText, f"   ❌ FFmpeg завершился с кодом {rc}: {(err or '').strip()[-300:]}\n")
+        for index, attempt in enumerate(video_attempts):
+            if self.probe_cancel.is_set():
+                return 0, 0.0
+            if index:
+                wx.CallAfter(self.log.AppendText, f"   🔁 Оценка: {attempt.processing.label}\n")
+            cmd = [
+                FFMPEG_PATH, "-hide_banner", "-loglevel", "error", "-y",
+                *attempt.processing.input_args,
+                "-ss", f"{start:.3f}", "-t", f"{length:.3f}", "-i", path,
+                "-map", "0:v:0", "-an", "-sn", *attempt.video_args, out,
+            ]
+            try:
+                self.probe_process = subprocess.Popen(
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="replace",
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                _, err = self.probe_process.communicate()
+                rc = self.probe_process.returncode
+            except Exception as e:
+                wx.CallAfter(self.log.AppendText, f"   ❌ Не удалось запустить ffmpeg: {e}\n")
+                return 0, 0.0
+            if self.probe_cancel.is_set():
+                return 0, 0.0
+            if rc == 0:
+                break
+            wx.CallAfter(self.log.AppendText, f"   ⚠ FFmpeg завершился с кодом {rc}: {(err or '').strip()[-300:]}\n")
+        else:
             return 0, 0.0
 
         probe = run_ffprobe_json(

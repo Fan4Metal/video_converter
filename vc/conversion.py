@@ -11,23 +11,20 @@ from dataclasses import dataclass
 
 import wx
 
-from vc.ffmpeg_tools import get_audio_bitrate
+from vc.ffmpeg_tools import check_gpu_tonemap_available, get_audio_bitrate
 from vc.file_row import FileRow
 from vc.formats import MP4_TAG_EXTENSIONS
 from vc.media_probe import display_dimensions, get_audio_channels, get_hdr_info, get_video_info
 from vc.resources import FFMPEG_PATH, get_resource_path
-from vc.settings import RESOLUTION_LIMITS, RowSettings, resolution_filter, target_resolution
+from vc.settings import RESOLUTION_LIMITS, RowSettings, target_resolution
 from vc.utils import copy_mp4_tags, format_elapsed, format_time, human_size, unique_output_path
 from vc.widgets import CheckListCombo
+from vc.video_processing import HW_DECODE_ARGS, VideoProcessing, needs_tonemap, processing_attempts, video_filter
 
 # Тип NAL-блока 6 — SEI, в нём H.264 несёт скрытые субтитры EIA-608/CEA-608.
 # В других кодеках тип 6 означает другое (в MPEG-2 — часть кадра), поэтому
 # фильтр ставится только на выход H.264.
 H264_STRIP_CAPTIONS_ARGS = ["-bsf:v", "filter_units=remove_types=6"]
-
-# Аппаратное декодирование на видеокартах NVIDIA. На HEVC 10-bit 4K конвертация
-# с ним в 2–2,5 раза быстрее; на H.264 1080p упирается в кодировщик и не меняется.
-HW_DECODE_ARGS = ("-hwaccel", "cuda")
 
 # Сколько последних строк вывода ffmpeg показать в логе при ошибке.
 FFMPEG_ERROR_TAIL_LINES = 12
@@ -42,6 +39,12 @@ class QueueOptions:
     add_suffix: bool
     copy_tags: bool
     save_subtitles: bool
+
+
+@dataclass(frozen=True)
+class VideoEncodeAttempt:
+    processing: VideoProcessing
+    video_args: list[str]
 
 
 class ConversionMixin:
@@ -300,6 +303,29 @@ class ConversionMixin:
         return selected
 
     # --- FFmpeg ---
+    def _build_video_attempts(
+        self, input_path: str, video_info: dict, skip_video: bool, encode_mode: int,
+        qp_slider: int, max_res: int, tonemap_mode: int,
+    ) -> list[VideoEncodeAttempt]:
+        if not skip_video and ("pix_fmt" not in video_info or "requires_tonemap" not in video_info):
+            video_info = {**get_video_info(input_path), **video_info}
+        gpu_tonemap = (
+            not skip_video and self.nvenc_available and needs_tonemap(video_info, tonemap_mode)
+            and check_gpu_tonemap_available(FFMPEG_PATH)
+        )
+        attempts = processing_attempts(
+            video_info, skip_video, tonemap_mode, max_res, self.nvenc_available, gpu_tonemap,
+        )
+        if not attempts:
+            wx.CallAfter(self.log.AppendText, "❌ Dolby Vision Profile 5 требует работающий GPU-фильтр libplacebo.\n")
+        return [
+            VideoEncodeAttempt(processing, self._build_video_args(
+                input_path, video_info, skip_video, encode_mode, qp_slider, max_res, tonemap_mode,
+                processing=processing, log_settings=index == 0,
+            ))
+            for index, processing in enumerate(attempts)
+        ]
+
     def _resolve_effective_settings(self, settings: RowSettings) -> RowSettings:
         """
         Возвращает действующие настройки кодирования: либо настройки строки
@@ -375,17 +401,25 @@ class ConversionMixin:
         qp_slider: int,
         max_res: int,
         tonemap_mode: int,
+        processing: VideoProcessing | None = None,
+        log_settings: bool = True,
     ) -> list[str]:
         """
         Возвращает аргументы видео для ffmpeg: либо ["-c:v", "copy"], либо
         полный набор фильтров/энкодера (NVENC или CPU-фолбэк).
         Скрытые субтитры вырезаются, только если на выходе H.264.
         """
+        processing = processing or VideoProcessing()
+
+        def log(message: str) -> None:
+            if log_settings:
+                wx.CallAfter(self.log.AppendText, message)
+
         if skip_video:
             source_codec = str(video_info.get("codec") or "")
             if not source_codec or source_codec == "?":
                 source_codec = str(get_video_info(input_path).get("codec") or "")
-            wx.CallAfter(self.log.AppendText, f"🎥 Видео: copy ({source_codec or '?'})\n")
+            log(f"🎥 Видео: copy ({source_codec or '?'})\n")
             if source_codec == "h264":
                 return ["-c:v", "copy", *H264_STRIP_CAPTIONS_ARGS]
             return ["-c:v", "copy"]
@@ -406,9 +440,8 @@ class ConversionMixin:
         else:
             needs_tonemap = auto_tonemap
 
-        wx.CallAfter(self.log.AppendText, f"🎨 Видео: {hdr_type}, tonemap={'on' if needs_tonemap else 'off'}\n")
+        log(f"🎨 Видео: {hdr_type}, tonemap={'on' if needs_tonemap else 'off'}\n")
 
-        scale_filter = ""
         if max_res in RESOLUTION_LIMITS:
             w, h = display_dimensions(video_info)
             if not (w and h):
@@ -416,28 +449,19 @@ class ConversionMixin:
             target = target_resolution(w, h, max_res)
             # Размер неизвестен — ставим фильтр: он сам ничего не меняет, если кадр помещается.
             if not (w and h) or target != (w, h):
-                scale_filter = f",{resolution_filter(max_res)}"
                 if w and h:
-                    wx.CallAfter(self.log.AppendText, f"📐 Разрешение: {w}×{h} → {target[0]}×{target[1]}\n")
+                    log(f"📐 Разрешение: {w}×{h} → {target[0]}×{target[1]}\n")
 
-        if needs_tonemap:
-            vf_filter = (
-                "zscale=t=linear:npl=30,format=gbrpf32le,"
-                "zscale=p=bt709,tonemap=hable:param=1.5:desat=0,"
-                "zscale=t=bt709:m=bt709:r=pc,format=yuv420p"
-                f"{scale_filter}"
-            )
-        else:
-            vf_filter = f"format=yuv420p{scale_filter}"
+        vf_filter = video_filter(video_info, max_res, needs_tonemap, processing)
 
         if self.nvenc_available:
             if encode_mode == 0:
                 rc_args = ["-rc", "vbr", "-cq", str(qp_slider), "-b:v", "0", "-qmin", "0"]
-                wx.CallAfter(self.log.AppendText, f"🎯 Режим: NVENC, QP={qp_slider}\n")
+                log(f"🎯 Режим: NVENC, QP={qp_slider}\n")
             else:
                 target_bitrate = f"{int(qp_slider * 1000)}k"
                 rc_args = ["-b:v", target_bitrate, "-maxrate", target_bitrate, "-bufsize", "2M"]
-                wx.CallAfter(self.log.AppendText, f"📦 Режим: NVENC, CBR={target_bitrate}\n")
+                log(f"📦 Режим: NVENC, CBR={target_bitrate}\n")
             video_encoder_args = [
                 "-c:v",
                 "h264_nvenc",
@@ -450,18 +474,18 @@ class ConversionMixin:
                 "hq",
                 "-b_ref_mode",
                 "middle",
-                "-spatial_aq",
+                "-spatial-aq",
                 "1",
             ]
         else:
             # Программный фолбэк на CPU, если аппаратный NVENC недоступен.
             if encode_mode == 0:
                 rc_args = ["-crf", str(qp_slider)]
-                wx.CallAfter(self.log.AppendText, f"🎯 Режим: CPU (libx264), CRF={qp_slider}\n")
+                log(f"🎯 Режим: CPU (libx264), CRF={qp_slider}\n")
             else:
                 target_bitrate = f"{int(qp_slider * 1000)}k"
                 rc_args = ["-b:v", target_bitrate, "-maxrate", target_bitrate, "-bufsize", "2M"]
-                wx.CallAfter(self.log.AppendText, f"📦 Режим: CPU (libx264), CBR={target_bitrate}\n")
+                log(f"📦 Режим: CPU (libx264), CBR={target_bitrate}\n")
             video_encoder_args = [
                 "-c:v",
                 "libx264",
@@ -472,7 +496,7 @@ class ConversionMixin:
                 "high",
             ]
 
-        return ["-pix_fmt", "yuv420p", "-vf", vf_filter, *video_encoder_args, *H264_STRIP_CAPTIONS_ARGS]
+        return ["-pix_fmt", processing.pixel_format, "-vf", vf_filter, *video_encoder_args, *H264_STRIP_CAPTIONS_ARGS]
 
     def run_ffmpeg_with_progress(
         self,
@@ -493,7 +517,7 @@ class ConversionMixin:
         audio_map_args = [arg for track_index, _, _ in audio_tracks for arg in ("-map", f"0:a:{track_index}")]
         audio_codec_args, audio_metadata_args = self._build_audio_args(eff.skip_audio, audio_tracks, video_info)
         subtitle_map_args, subtitle_codec_args, subtitle_metadata_args = self._build_subtitle_args(selected_subtitles)
-        video_args = self._build_video_args(
+        video_attempts = self._build_video_attempts(
             input_path=input_path,
             video_info=video_info,
             skip_video=eff.skip_video,
@@ -508,7 +532,6 @@ class ConversionMixin:
             "0:v:0",
             *audio_map_args,
             *subtitle_map_args,
-            *video_args,
             *audio_codec_args,
             "-map_metadata",
             "-1",
@@ -518,16 +541,12 @@ class ConversionMixin:
             output_path,
         ]
 
-        hw_decode_args = self.hw_decode_args(eff.skip_video)
-        if hw_decode_args:
-            wx.CallAfter(self.log.AppendText, "🚀 Декодирование: NVDEC (CUDA)\n")
-        # С аппаратным декодированием ffmpeg может упасть на файле, который
-        # программно декодируется нормально, — тогда повторяем без него.
-        attempts = [hw_decode_args, []] if hw_decode_args else [[]]
-        for attempt, input_args in enumerate(attempts):
-            if attempt > 0:
-                wx.CallAfter(self.log.AppendText, "🔁 Повтор с программным декодированием\n")
-            cmd = [FFMPEG_PATH, "-hide_banner", "-y", *input_args, "-i", input_path, *output_args]
+        for index, attempt in enumerate(video_attempts):
+            prefix = "🔁 Повтор: " if index else "🚀 "
+            if not eff.skip_video:
+                wx.CallAfter(self.log.AppendText, f"{prefix}{attempt.processing.label}\n")
+            cmd = [FFMPEG_PATH, "-hide_banner", "-y", *attempt.processing.input_args,
+                   "-i", input_path, *attempt.video_args, *output_args]
             result = self._run_ffmpeg_process(cmd, duration, gauge, row, entry)
             if result is not False:
                 return bool(result)

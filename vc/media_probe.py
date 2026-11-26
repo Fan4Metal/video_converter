@@ -196,12 +196,13 @@ def parse_hdr_info(probe: dict) -> dict:
         "color_space": color_space,
     })
 
-    # Dolby Vision (очень приблизительно)
-    dv_profile = None
+    # ffprobe сообщает профиль Dolby Vision в side_data, а не в tags.
+    side_data = stream.get("side_data_list", []) or []
+    dv_profile = next((to_int(d.get("dv_profile")) for d in side_data if "dv_profile" in d), None)
     for k, v in tags.items():
         ks = str(k).lower()
         vs = str(v).lower()
-        if "dolby" in ks or "dv" in ks:
+        if not dv_profile and ("dolby" in ks or "dv" in ks):
             if "profile" in vs or vs.isdigit():
                 dv_profile = v
                 break
@@ -213,8 +214,7 @@ def parse_hdr_info(probe: dict) -> dict:
         result["requires_tonemap"] = True
         return result
 
-    side_data = stream.get("side_data_list", []) or []
-    if any("hdr10plus" in str(d).lower() for d in side_data):
+    if any("hdr10plus" in str(d).lower() or "2094-40" in str(d) for d in side_data):
         result["is_hdr"] = True
         result["type"] = "HDR10+"
         result["requires_tonemap"] = True
@@ -227,7 +227,7 @@ def parse_hdr_info(probe: dict) -> dict:
     elif "arib-std-b67" in color_transfer or "hlg" in color_transfer:
         result["is_hdr"] = True
         result["type"] = "HLG"
-        result["requires_tonemap"] = False
+        result["requires_tonemap"] = True
     elif "bt2020" in color_primaries:
         result["is_hdr"] = True
         result["type"] = "BT.2020 SDR"
@@ -315,6 +315,9 @@ def parse_video_info(probe: dict) -> dict:
     hdr = parse_hdr_info(probe)
     info["hdr_type"] = hdr["type"]
     info["requires_tonemap"] = bool(hdr["requires_tonemap"])
+    for key in ("pix_fmt", "color_transfer", "color_primaries", "color_space", "dolby_profile"):
+        info[key] = hdr[key]
+    info["color_range"] = stream.get("color_range") or ""
 
     return info
 

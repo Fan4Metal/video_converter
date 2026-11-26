@@ -48,7 +48,7 @@ def nvenc_args(qp: int) -> list[str]:
         "-pix_fmt", "yuv420p", "-vf", "format=yuv420p",
         "-c:v", "h264_nvenc", "-preset", "p4",
         "-rc", "vbr", "-cq", str(qp), "-b:v", "0", "-qmin", "0",
-        "-profile:v", "high", "-tune", "hq", "-b_ref_mode", "middle", "-spatial_aq", "1",
+        "-profile:v", "high", "-tune", "hq", "-b_ref_mode", "middle", "-spatial-aq", "1",
     ]
 
 

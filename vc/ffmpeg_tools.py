@@ -1,8 +1,10 @@
 """Проверка FFmpeg/NVENC и параметры кодирования аудио."""
 import re
 import subprocess
+from functools import lru_cache
 
 from vc.utils import to_int
+from vc.video_processing import VULKAN_DEVICE_ARGS, VideoProcessing, video_filter
 
 
 def get_ffmpeg_version(ffmpeg_path: str) -> dict:
@@ -54,6 +56,31 @@ def check_nvenc_available(ffmpeg_path: str) -> bool:
         )
         return result.returncode == 0
     except Exception:
+        return False
+
+
+@lru_cache(maxsize=1)
+def check_gpu_tonemap_available(ffmpeg_path: str) -> bool:
+    """Проверка реальной цепочки Vulkan → CUDA → NVENC, один раз по требованию.
+
+    Наличие имени libplacebo в -filters не гарантирует поддержку драйвером
+    обмена памятью. Сборка Essentials и неподходящий драйвер дают CPU-фолбэк.
+    """
+    source = (
+        "color=s=256x256:r=1:d=1,format=yuv420p10le,"
+        "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"
+    )
+    try:
+        result = subprocess.run(
+            [ffmpeg_path, "-hide_banner", "-loglevel", "error", *VULKAN_DEVICE_ARGS,
+             "-f", "lavfi", "-i", source, "-frames:v", "1", "-an",
+             "-vf", video_filter({}, 0, True, VideoProcessing("vulkan")),
+             "-c:v", "h264_nvenc", "-f", "null", "-"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            creationflags=subprocess.CREATE_NO_WINDOW, timeout=20,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
         return False
 
 
