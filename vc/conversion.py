@@ -19,7 +19,7 @@ from vc.resources import FFMPEG_PATH, get_resource_path
 from vc.settings import RESOLUTION_LIMITS, RowSettings, target_resolution
 from vc.utils import copy_mp4_tags, format_elapsed, format_time, human_size, unique_output_path
 from vc.widgets import CheckListCombo
-from vc.video_processing import HW_DECODE_ARGS, VideoProcessing, needs_tonemap, processing_attempts, video_filter
+from vc.video_processing import VideoProcessing, needs_tonemap, processing_attempts, video_filter
 
 # Тип NAL-блока 6 — SEI, в нём H.264 несёт скрытые субтитры EIA-608/CEA-608.
 # В других кодеках тип 6 означает другое (в MPEG-2 — часть кадра), поэтому
@@ -425,22 +425,13 @@ class ConversionMixin:
             return ["-c:v", "copy"]
 
         # Используем данные, собранные при добавлении файла (кэш), без повторного запуска ffprobe.
-        if "requires_tonemap" in video_info:
-            hdr_type = video_info.get("hdr_type") or "SDR"
-            auto_tonemap = bool(video_info.get("requires_tonemap"))
-        else:
+        if "requires_tonemap" not in video_info:
             hdr = get_hdr_info(input_path)
-            hdr_type = hdr["type"]
-            auto_tonemap = bool(hdr["requires_tonemap"])
+            video_info = {**video_info, "hdr_type": hdr["type"], "requires_tonemap": hdr["requires_tonemap"]}
+        hdr_type = video_info.get("hdr_type") or "SDR"
+        tonemap = needs_tonemap(video_info, tonemap_mode)
 
-        if tonemap_mode == 2:
-            needs_tonemap = False
-        elif tonemap_mode == 1:
-            needs_tonemap = True
-        else:
-            needs_tonemap = auto_tonemap
-
-        log(f"🎨 Видео: {hdr_type}, tonemap={'on' if needs_tonemap else 'off'}\n")
+        log(f"🎨 Видео: {hdr_type}, tonemap={'on' if tonemap else 'off'}\n")
 
         if max_res in RESOLUTION_LIMITS:
             w, h = display_dimensions(video_info)
@@ -452,7 +443,7 @@ class ConversionMixin:
                 if w and h:
                     log(f"📐 Разрешение: {w}×{h} → {target[0]}×{target[1]}\n")
 
-        vf_filter = video_filter(video_info, max_res, needs_tonemap, processing)
+        vf_filter = video_filter(video_info, max_res, tonemap, processing)
 
         if self.nvenc_available:
             if encode_mode == 0:
@@ -551,15 +542,6 @@ class ConversionMixin:
             if result is not False:
                 return bool(result)
         return False
-
-    def hw_decode_args(self, skip_video: bool) -> list[str]:
-        """
-        Аргументы аппаратного декодирования NVDEC: только при перекодировании
-        видео и наличии NVIDIA. Кадры выгружаются в память, фильтры (format,
-        scale, tonemap) работают как прежде. Кодек или профиль, который NVDEC
-        не поддерживает, ffmpeg сам декодирует программно.
-        """
-        return list(HW_DECODE_ARGS) if self.nvenc_available and not skip_video else []
 
     def _run_ffmpeg_process(
         self, cmd: list[str], duration: float, gauge: wx.Gauge | None, row: int, entry: FileRow | None
