@@ -3,6 +3,7 @@ from dataclasses import dataclass
 
 from vc.media_probe import display_dimensions
 from vc.settings import RESOLUTION_LIMITS, resolution_filter, target_resolution
+from vc.utils import to_int
 
 
 HW_DECODE_ARGS = ("-hwaccel", "cuda")
@@ -25,6 +26,13 @@ STRIP_HDR_FILTER = ",".join(
         "DOVI_RPU_BUFFER", "DOVI_METADATA", "DYNAMIC_HDR_VIVID",
     )
 )
+# Поворот по метке с телефона: угол против часовой стрелки, как его сообщает
+# ffprobe (по модулю 360). Пиксели совпадают с авторотацией ffmpeg на CPU.
+VULKAN_ROTATION = {
+    90: "transpose_vulkan=dir=cclock",
+    180: "flip_vulkan",
+    270: "transpose_vulkan=dir=clock",
+}
 
 
 @dataclass(frozen=True)
@@ -32,6 +40,8 @@ class VideoProcessing:
     backend: str = "cpu"
     input_args: tuple[str, ...] = ()
     label: str = "Обработка и декодирование: CPU"
+    # Поворот кадра Vulkan-фильтром вместо авторотации ffmpeg (см. VULKAN_ROTATION).
+    rotate_filter: str = ""
 
     @property
     def pixel_format(self) -> str:
@@ -58,14 +68,18 @@ def processing_attempts(
     attempts = []
     tonemap = needs_tonemap(info, tonemap_mode)
     if nvenc and tonemap and gpu_tonemap:
-        # Авторотация CUDA-кадров зависит от формата и фильтров сборки FFmpeg.
-        # Поворот в RAM перед загрузкой сохраняет прежнюю геометрию и метки.
-        if not info.get("rotation"):
+        # Авторотация ffmpeg не умеет поворачивать CUDA-кадры, поэтому метку
+        # поворота сбрасываем и поворачиваем кадр сами в Vulkan. Нестандартный
+        # угол остаётся авторотации на CPU в следующей попытке.
+        rotation = to_int(info.get("rotation")) % 360
+        if rotation == 0 or rotation in VULKAN_ROTATION:
+            rotate_args = ("-noautorotate", "-display_rotation", "0") if rotation else ()
             attempts.append(VideoProcessing(
                 "vulkan",
-                (*VULKAN_DEVICE_ARGS, "-hwaccel", "cuda", "-hwaccel_device", "vc_cuda",
+                (*VULKAN_DEVICE_ARGS, *rotate_args, "-hwaccel", "cuda", "-hwaccel_device", "vc_cuda",
                  "-hwaccel_output_format", "cuda"),
                 "HDR→SDR: NVDEC → Vulkan/libplacebo → NVENC (без RAM)",
+                VULKAN_ROTATION.get(rotation, ""),
             ))
         attempts.append(VideoProcessing(
             "vulkan", VULKAN_DEVICE_ARGS,
@@ -108,7 +122,8 @@ def video_filter(info: dict, max_res: int, tonemap: bool, processing: VideoProce
             )
         # hwupload, в отличие от hwmap, поддерживает обе стороны CUDA/Vulkan
         # на Windows. Копирование выполняется внутри GPU.
-        return f"hwupload,{pl},{STRIP_HDR_FILTER},hwupload=derive_device=cuda,format=cuda"
+        rotate = f"{processing.rotate_filter}," if processing.rotate_filter else ""
+        return f"hwupload,{rotate}{pl},{STRIP_HDR_FILTER},hwupload=derive_device=cuda,format=cuda"
     if tonemap:
         # Один проход zscale вместо двух, без изменения кривой/яркости Hable.
         vf = (

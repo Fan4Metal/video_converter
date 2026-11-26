@@ -138,7 +138,7 @@ uv sync --no-dev
 
 ## Technical details
 
-- HDR → SDR: NVDEC → Vulkan/libplacebo → NVENC, transferring CUDA ↔ Vulkan frames inside the GPU. On failure, retries with software decoding and the same GPU tone mapping, then the CPU fallback. GPU tone mapping is checked with a short real encode on first use.
+- HDR → SDR: NVDEC → Vulkan/libplacebo → NVENC, transferring CUDA ↔ Vulkan frames inside the GPU. Portrait phone videos are rotated there too (`transpose_vulkan`), and the rotation tag is reset. On failure, retries with software decoding and the same GPU tone mapping, then the CPU fallback. GPU tone mapping is checked with a short real encode on first use.
 - SDR 8-bit 4:2:0 without resizing or rotation: NVDEC → NVENC, without pixel conversion or RAM transfers. Full-range video, other formats, rotation and resizing retain the existing CPU filters; NVDEC failures fall back to software decoding.
 - Video: `h264_nvenc` (VBR with `-cq` for QP, or `-b:v`/`-maxrate`/`-bufsize` for CBR), falling back to `libx264` (`-crf` / CBR, preset `medium`).
 - Output is 8-bit H.264 4:2:0. GPU tone mapping produces BT.709 limited-range using BT.2390, dynamic peak detection, perceptual gamut mapping and blue-noise dithering. Libplacebo applies Dolby Vision RPU; the profile is read from ffprobe side data. Profile 5 requires working libplacebo because a regular HDR10 fallback would produce incorrect colors.

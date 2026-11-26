@@ -57,8 +57,23 @@ class ProcessingTests(unittest.TestCase):
         self.assertNotIn("hwdownload", vf)
         self.assertIn("DOVI_METADATA", vf)
 
-    def test_rotated_hdr_uses_software_autorotation_before_gpu(self):
-        attempt = self.attempts(HDR | {"rotation": 90})[0]
+    def test_rotated_hdr_keeps_nvdec_and_rotates_in_vulkan(self):
+        for rotation, rotate in ((90, "transpose_vulkan=dir=cclock"), (-90, "transpose_vulkan=dir=clock"),
+                                 (-180, "flip_vulkan")):
+            with self.subTest(rotation=rotation):
+                info = HDR | {"rotation": rotation}
+                attempts = self.attempts(info)
+                gpu = attempts[0]
+                self.assertIn("-hwaccel_output_format", gpu.input_args)
+                self.assertIn("-noautorotate", gpu.input_args)
+                self.assertEqual(gpu.input_args[gpu.input_args.index("-display_rotation") + 1], "0")
+                self.assertTrue(video_filter(info, 0, True, gpu).startswith(f"hwupload,{rotate},libplacebo="))
+                # Повтор с программным декодированием поворачивает авторотацией на CPU.
+                self.assertNotIn("-noautorotate", attempts[1].input_args)
+                self.assertTrue(video_filter(info, 0, True, attempts[1]).startswith("hwupload,libplacebo="))
+
+    def test_unusual_rotation_uses_software_autorotation_before_gpu(self):
+        attempt = self.attempts(HDR | {"rotation": 45})[0]
         self.assertEqual(attempt.backend, "vulkan")
         self.assertNotIn("-hwaccel", attempt.input_args)
 
